@@ -1,7 +1,7 @@
 # 🤖 JARVIS AI ASSISTANT
 
 <p align="center">
-  <img src="./JARVIS-BANNER.png" width="100%" alt="JARVIS AI Assistant Banner">
+  <img src="./JARVIS%20AI%20Assistant.png" width="100%" alt="JARVIS AI Assistant Banner">
 </p>
 
 <p align="center">
