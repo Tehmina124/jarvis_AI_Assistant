@@ -1,60 +1,112 @@
+
 """
 JARVIS AI Assistant - Tehmina Anwar
-Console-based assistant. Web-related search commands automatically open your
-default web browser and also show search results in the terminal.
+Streamlit Application
 """
 
-from __future__ import annotations
-
 import ast
+import base64
 import json
 import operator
 import os
 import re
-import webbrowser
 from datetime import datetime
 from pathlib import Path
-from textwrap import shorten
 from urllib.parse import quote_plus
 
+import streamlit as st
 from dotenv import load_dotenv
 from groq import Groq
 from ddgs import DDGS
 from pypdf import PdfReader
+from gtts import gTTS
+from streamlit_mic_recorder import mic_recorder
 
-# -------------------- Configuration --------------------
+
+# ==================== CONFIGURATION ====================
+
+st.set_page_config(
+    page_title="JARVIS AI Assistant",
+    page_icon="🤖",
+    layout="wide"
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+
 DATA_DIR = BASE_DIR / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(exist_ok=True)
 
 MEMORY_FILE = DATA_DIR / "memory.json"
 NOTES_FILE = DATA_DIR / "notes.json"
 TASKS_FILE = DATA_DIR / "tasks.json"
-PDF_TEXT_FILE = DATA_DIR / "loaded_pdf.txt"
 
-MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+def get_setting(name, default=""):
+    try:
+        return st.secrets.get(name, os.getenv(name, default))
+    except Exception:
+        return os.getenv(name, default)
+
+API_KEY = get_setting("GROQ_API_KEY").strip()
+MODEL = get_setting("GROQ_MODEL", "openai/gpt-oss-120b")
+VISION_MODEL = get_setting(
+    "GROQ_VISION_MODEL",
+    "qwen/qwen3.8-27b"
+)
+
+USERNAME = get_setting("JARVIS_USERNAME", "Tehmina")
+PASSWORD = get_setting("JARVIS_PASSWORD", "12345")
+
 client = Groq(api_key=API_KEY) if API_KEY else None
-MAX_MEMORY_ITEMS = 200
-MAX_MEMORY_CHARS = 3000
 
 
-# -------------------- JSON storage and memory --------------------
-def read_json(path: Path, default):
+# ==================== DESIGN ====================
+
+st.markdown("""
+<style>
+.stApp {
+    background: linear-gradient(
+        135deg, #081226, #101b35, #07101f
+    );
+}
+[data-testid="stSidebar"] {
+    background: #0b1529;
+}
+h1, h2, h3, p, label {
+    color: #e8f3ff;
+}
+.hero {
+    padding: 22px;
+    border: 1px solid #24466b;
+    border-radius: 18px;
+    background: linear-gradient(110deg, #102746, #101a32);
+}
+.hero p {
+    color: #9fb9d5;
+}
+div.stButton > button {
+    border-radius: 10px;
+    border: 1px solid #2874a6;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ==================== JSON STORAGE ====================
+
+def read_json(path, default):
     try:
         if path.exists():
-            with path.open("r", encoding="utf-8") as file:
-                return json.load(file)
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
     except (OSError, json.JSONDecodeError):
         pass
     return default
 
 
-def write_json(path: Path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(value, file, ensure_ascii=False, indent=2)
+def write_json(path, value):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, indent=2)
 
 
 def load_memory():
@@ -62,470 +114,941 @@ def load_memory():
     return value if isinstance(value, list) else []
 
 
-def save_memory(role: str, content: str):
+def save_memory(role, content):
     memory = load_memory()
+
     memory.append({
         "role": role,
-        "content": str(content)[:MAX_MEMORY_CHARS],
-        "time": datetime.now().isoformat(timespec="seconds"),
+        "content": str(content)[:3000],
+        "time": datetime.now().isoformat(timespec="seconds")
     })
-    write_json(MEMORY_FILE, memory[-MAX_MEMORY_ITEMS:])
+
+    write_json(MEMORY_FILE, memory[-200:])
 
 
-def get_recent_history(limit=10):
+def recent_history(limit=10):
     history = []
+
     for item in load_memory()[-limit:]:
         role = item.get("role")
         content = item.get("content", "")
+
         if role in {"user", "assistant"} and content:
-            history.append({"role": role, "content": content})
+            history.append({
+                "role": role,
+                "content": content
+            })
+
     return history
 
 
-# -------------------- AI --------------------
-def ask_ai(prompt: str, system=None, history=None) -> str:
+# ==================== AI ASSISTANT ====================
+
+def ask_ai(prompt, system=None, history=None):
+
     if not client:
-        return (
-            "Groq API key missing. Create a .env file beside app.py and add:\n"
-            "GROQ_API_KEY=your_actual_groq_api_key"
-        )
+        return "Groq API key missing. Add GROQ_API_KEY to your Secrets."
+
     messages = [{
         "role": "system",
         "content": system or (
             "You are JARVIS, a helpful AI assistant created for Tehmina. "
-            "Answer clearly and helpfully. Use simple explanations and examples."
-        ),
+            "Answer clearly and use simple explanations."
+        )
     }]
+
     if history:
         messages.extend(history[-10:])
-    messages.append({"role": "user", "content": prompt})
+
+    messages.append({
+        "role": "user",
+        "content": prompt
+    })
+
     try:
         response = client.chat.completions.create(
-            model=MODEL, messages=messages, temperature=0.4, max_tokens=1600
+            model=MODEL,
+            messages=messages,
+            temperature=0.4,
+            max_tokens=1600
         )
-        return (response.choices[0].message.content or "No response received.").strip()
+
+        return (
+            response.choices[0].message.content
+            or "No response received."
+        ).strip()
+
     except Exception as exc:
-        return f"AI request error: {exc}\nCheck GROQ_API_KEY, GROQ_MODEL, and internet connection."
+        return f"AI request error: {exc}"
 
 
-# -------------------- Safe calculator --------------------
-def calculate(expression: str):
+# ==================== CAMERA IMAGE ANALYSIS ====================
+
+def analyze_image(image_bytes, question):
+
+    if not client:
+        return "Groq API key missing."
+
+    encoded_image = base64.b64encode(
+        image_bytes
+    ).decode("utf-8")
+
+    image_url = f"data:image/jpeg;base64,{encoded_image}"
+
+    try:
+        response = client.chat.completions.create(
+            model=VISION_MODEL,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": question
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": image_url
+                        }
+                    }
+                ]
+            }],
+            temperature=0.3,
+            max_tokens=1200
+        )
+
+        return (
+            response.choices[0].message.content
+            or "No response received."
+        ).strip()
+
+    except Exception as exc:
+        return f"Image analysis error: {exc}"
+
+
+# ==================== VOICE ASSISTANT ====================
+
+def transcribe_audio(audio_bytes):
+
+    if not client:
+        return "Groq API key missing."
+
+    try:
+        response = client.audio.transcriptions.create(
+            file=("voice.wav", audio_bytes),
+            model="whisper-large-v3-turbo",
+            response_format="text"
+        )
+
+        return str(response).strip()
+
+    except Exception as exc:
+        return f"Voice transcription error: {exc}"
+
+
+def speak_text(text):
+
+    try:
+        audio_path = DATA_DIR / "jarvis_response.mp3"
+
+        gTTS(
+            text=text[:4500],
+            lang="en"
+        ).save(str(audio_path))
+
+        st.audio(
+            str(audio_path),
+            format="audio/mp3"
+        )
+
+    except Exception as exc:
+        st.error(f"Voice playback error: {exc}")
+
+
+# ==================== SAFE CALCULATOR ====================
+
+def calculate(expression):
+
     binary_ops = {
-        ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
-        ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
-        ast.Mod: operator.mod, ast.Pow: operator.pow,
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow
     }
-    unary_ops = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    unary_ops = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg
+    }
 
     def evaluate(node):
+
         if isinstance(node, ast.Expression):
             return evaluate(node.body)
-        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-            return node.value
-        if isinstance(node, ast.BinOp) and type(node.op) in binary_ops:
-            right = evaluate(node.right)
-            if isinstance(node.op, ast.Pow) and abs(right) > 100:
-                raise ValueError("Exponent is too large.")
-            result = binary_ops[type(node.op)](evaluate(node.left), right)
-            if isinstance(result, (int, float)) and abs(result) > 1e100:
-                raise ValueError("Result is too large.")
-            return result
-        if isinstance(node, ast.UnaryOp) and type(node.op) in unary_ops:
-            return unary_ops[type(node.op)](evaluate(node.operand))
-        raise ValueError("Use numbers, +, -, *, /, //, %, **, and parentheses only.")
+
+        if isinstance(node, ast.Constant):
+            if type(node.value) in (int, float):
+                return node.value
+
+        if isinstance(node, ast.BinOp):
+            if type(node.op) in binary_ops:
+
+                right = evaluate(node.right)
+
+                if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                    raise ValueError("Exponent too large.")
+
+                result = binary_ops[type(node.op)](
+                    evaluate(node.left),
+                    right
+                )
+
+                if isinstance(result, (int, float)):
+                    if abs(result) > 1e100:
+                        raise ValueError("Result too large.")
+
+                return result
+
+        if isinstance(node, ast.UnaryOp):
+            if type(node.op) in unary_ops:
+                return unary_ops[type(node.op)](
+                    evaluate(node.operand)
+                )
+
+        raise ValueError("Invalid mathematical expression.")
 
     return evaluate(ast.parse(expression, mode="eval"))
 
 
-# -------------------- Automatic browser + web search --------------------
-def get_search_query(command: str):
-    """Return a search query for common natural-language web commands."""
-    text = command.strip()
-    patterns = [
-        r"^(?:please\s+)?(?:open\s+)?(?:the\s+)?(?:web\s+)?browser\s+and\s+search\s+(?:for\s+)?(.+)$",
-        r"^(?:please\s+)?open\s+(?:google\s+)?chrome\s+and\s+(?:search\s+for|google)\s+(.+)$",
-        r"^(?:please\s+)?open\s+(?:the\s+)?(?:vs\s+code\s+)?browser\s+panel\s+and\s+search\s+(?:for\s+)?(.+)$",
-        r"^(?:please\s+)?google\s+search\s+(.+)$",
-        r"^(?:please\s+)?search(?:\s+the\s+web)?(?:\s+for)?\s+(.+)$",
-        r"^(?:please\s+)?look\s+up\s+(.+)$",
-        r"^(?:please\s+)?google\s+(.+)$",
-        r"^(?:please\s+)?find\s+(?:information|details|news|websites|articles)\s+(?:about|on|for)\s+(.+)$",
-    ]
-    for pattern in patterns:
-        match = re.match(pattern, text, flags=re.IGNORECASE)
-        if match:
-            return match.group(1).strip()
-    return None
+# ==================== WEB SEARCH ====================
 
-
-def web_search(query: str, max_results=6):
-    query = query.strip()
-    if not query:
-        print("Please enter a search query.")
-        return
-
-    # Open the user's default browser automatically to Google results.
-    search_url = "https://www.google.com/search?q=" + quote_plus(query)
-    try:
-        opened = webbrowser.open_new_tab(search_url)
-        if opened:
-            print("\n🌐 Opened your default web browser for:", query)
-        else:
-            print("\nBrowser could not be launched automatically. Open this URL:")
-            print(search_url)
-    except Exception as exc:
-        print("Could not open browser:", exc)
-        print("Search URL:", search_url)
+def web_search(query):
 
     results = []
+
     try:
         with DDGS() as search_client:
-            for item in search_client.text(query, max_results=max_results):
+
+            for item in search_client.text(
+                query,
+                max_results=6
+            ):
+
                 results.append({
-                    "title": str(item.get("title", "Untitled")),
-                    "body": str(item.get("body", "")),
-                    "href": str(item.get("href", "")),
+                    "title": item.get("title", ""),
+                    "body": item.get("body", ""),
+                    "href": item.get("href", "")
                 })
+
     except Exception as exc:
-        print(f"\nSearch-results provider error: {exc}")
-        print("The browser search page has still been opened.")
-        return
+        st.error(f"Search error: {exc}")
+
+    return results
+
+
+def show_search_results(results, query):
+
+    st.subheader(f"Search Results: {query}")
 
     if not results:
-        print("\nNo search results were returned by the results provider.")
-        print("Use the Google results page that was opened in your browser.")
-        return
+        st.info("No results found.")
 
-    print("\n========== WEB SEARCH RESULTS ==========")
     for index, item in enumerate(results, 1):
-        print(f"\n{index}. {item['title']}")
-        if item["body"]:
-            print("   " + shorten(item["body"].replace("\n", " "), width=260, placeholder="..."))
-        if item["href"]:
-            print("   Link: " + item["href"])
-    print("\nBrowser opened automatically. Search results are also shown above.")
 
+        st.markdown(
+            f"**{index}. [{item['title']}]({item['href']})**"
+        )
 
-# -------------------- PDF assistant --------------------
-def get_pdf_text(path_text: str):
-    path = Path(path_text.strip().strip('"'))
-    if not path.is_absolute():
-        path = BASE_DIR / path
-    if not path.exists() or not path.is_file():
-        print("PDF not found. Please enter its full file path.")
-        return ""
-    try:
-        reader = PdfReader(str(path))
-        text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        if not text.strip():
-            print("No selectable text found. This may be a scanned PDF requiring OCR.")
-            return ""
-        PDF_TEXT_FILE.write_text(text, encoding="utf-8")
-        print(f"PDF loaded: {path.name} | Pages: {len(reader.pages)} | Characters: {len(text)}")
-        return text
-    except Exception as exc:
-        print("PDF loading error:", exc)
-        return ""
+        st.write(item["body"])
 
-
-def loaded_pdf_text():
-    try:
-        return PDF_TEXT_FILE.read_text(encoding="utf-8") if PDF_TEXT_FILE.exists() else ""
-    except OSError:
-        return ""
-
-
-def summarize_pdf():
-    text = loaded_pdf_text()
-    if not text:
-        print("Load a PDF first using option 9.")
-        return
-    answer = ask_ai("Summarize this PDF using headings, key points, important details, and a conclusion:\n\n" + text[:18000])
-    print("\nJARVIS:\n", answer)
-
-
-def ask_pdf():
-    text = loaded_pdf_text()
-    if not text:
-        print("Load a PDF first using option 9.")
-        return
-    question = input("Question about the PDF: ").strip()
-    if not question:
-        return
-    answer = ask_ai(
-        "Answer using the PDF content below. If the answer is not present, say so. "
-        "Include a short supporting excerpt when possible.\n\nPDF CONTENT:\n"
-        + text[:18000] + "\n\nQUESTION:\n" + question
+    st.markdown(
+        f"[Open Google Search](https://www.google.com/search?q={quote_plus(query)})"
     )
-    print("\nJARVIS:", answer)
-    save_memory("user", "PDF question: " + question)
-    save_memory("assistant", answer)
 
 
-# -------------------- Chat and assistants --------------------
-def ai_chat():
-    print("\nJARVIS Chat started. Type 'back' to return to the main menu.")
-    print("Examples: search latest AI news | google Python internships | calculate 25*50")
-    while True:
-        user_input = input("\nYou: ").strip()
-        if not user_input:
-            continue
-        if user_input.lower() in {"back", "exit", "quit"}:
-            break
+# ==================== PDF FUNCTIONS ====================
 
-        query = get_search_query(user_input)
-        if query:
-            web_search(query)
-            save_memory("user", user_input)
-            save_memory("assistant", f"Web search performed for: {query}")
-            continue
+def extract_pdf(uploaded_file):
 
-        lower = user_input.lower()
-        if lower.startswith(("calculate ", "calc ")):
-            expression = re.sub(r"^(calculate|calc)\s+", "", user_input, flags=re.I)
-            try:
-                answer = str(calculate(expression))
-            except Exception as exc:
-                answer = f"Calculator error: {exc}"
-        elif any(term in lower for term in (
-            "what time", "current time", "date today", "today's date",
-            "what is the date", "time now", "current date",
-        )):
-            answer = datetime.now().strftime("%A, %d %B %Y | %I:%M:%S %p")
+    try:
+        reader = PdfReader(uploaded_file)
+
+        text = "\n".join(
+            page.extract_text() or ""
+            for page in reader.pages
+        )
+
+        return text, len(reader.pages)
+
+    except Exception:
+        return "", 0
+
+
+# ==================== SESSION STATE ====================
+
+if "logged_in" not in st.session_state:
+    st.session_state.logged_in = False
+
+if "chat_messages" not in st.session_state:
+    st.session_state.chat_messages = []
+
+if "pdf_text" not in st.session_state:
+    st.session_state.pdf_text = ""
+
+
+# ==================== LOGIN ====================
+
+if not st.session_state.logged_in:
+
+    st.markdown("""
+    <div class="hero">
+        <h1>🤖 JARVIS AI ASSISTANT</h1>
+        <p>Created by Tehmina Anwar</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    left, center, right = st.columns([1, 1.2, 1])
+
+    with center:
+
+        st.subheader("🔐 Login")
+
+        with st.form("login_form"):
+
+            username = st.text_input("Username")
+
+            password = st.text_input(
+                "Password",
+                type="password"
+            )
+
+            login_button = st.form_submit_button(
+                "Login",
+                use_container_width=True
+            )
+
+        if login_button:
+
+            if username == USERNAME and password == PASSWORD:
+
+                st.session_state.logged_in = True
+                st.rerun()
+
+            else:
+                st.error("Invalid username or password.")
+
+    st.stop()
+
+
+# ==================== SIDEBAR ====================
+
+with st.sidebar:
+
+    st.markdown("## 🤖 JARVIS")
+
+    st.caption("AI Assistant | Tehmina Anwar")
+
+    page = st.radio(
+        "Navigation",
+        [
+            "AI Chat",
+            "Voice Assistant",
+            "Camera Assistant",
+            "Calculator",
+            "Date & Time",
+            "Web Search",
+            "Study Assistant",
+            "Coding Assistant",
+            "Notes Manager",
+            "Task Manager",
+            "PDF Assistant",
+            "Conversation Memory",
+            "Email & Message Writer",
+            "Help"
+        ]
+    )
+
+    st.divider()
+
+    if st.button("Logout"):
+
+        st.session_state.logged_in = False
+        st.rerun()
+
+
+# ==================== MAIN HEADER ====================
+
+st.markdown("""
+<div class="hero">
+    <h1>🤖 JARVIS AI ASSISTANT</h1>
+    <p>Your Personal AI Assistant</p>
+</div>
+""", unsafe_allow_html=True)
+
+
+# ==================== 1. AI CHAT ====================
+
+if page == "AI Chat":
+
+    st.subheader("💬 AI Chat")
+
+    for message in st.session_state.chat_messages:
+
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    prompt = st.chat_input("Message JARVIS...")
+
+    if prompt:
+
+        st.session_state.chat_messages.append({
+            "role": "user",
+            "content": prompt
+        })
+
+        save_memory("user", prompt)
+
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        search_match = re.match(
+            r"^(?:search(?: the web)?(?: for)?|google(?: search)?|look up)\s+(.+)$",
+            prompt.strip(),
+            flags=re.I
+        )
+
+        if search_match:
+
+            query = search_match.group(1)
+
+            results = web_search(query)
+
+            show_search_results(results, query)
+
+            answer = f"Web search performed for: {query}"
+
         else:
-            answer = ask_ai(user_input, history=get_recent_history(limit=10))
-        print("\nJARVIS:", answer)
-        save_memory("user", user_input)
+
+            with st.spinner("JARVIS is thinking..."):
+
+                answer = ask_ai(
+                    prompt,
+                    history=recent_history()
+                )
+
+            with st.chat_message("assistant"):
+                st.markdown(answer)
+
+        st.session_state.chat_messages.append({
+            "role": "assistant",
+            "content": answer
+        })
+
         save_memory("assistant", answer)
 
-
-def calculator_menu():
-    expression = input("Math expression (e.g. 25*50 or (100+20)/4): ").strip()
-    try:
-        print("Answer:", calculate(expression))
-    except Exception as exc:
-        print("Calculator error:", exc)
+    if st.button("Clear Chat"):
+        st.session_state.chat_messages = []
+        st.rerun()
 
 
-def date_time_menu():
-    print("Current date and time:", datetime.now().strftime("%A, %d %B %Y | %I:%M:%S %p"))
+# ==================== 2. VOICE ASSISTANT ====================
+
+elif page == "Voice Assistant":
+
+    st.subheader("🎙️ Voice Assistant")
+
+    st.write(
+        "Speak to JARVIS using your microphone."
+    )
+
+    audio = mic_recorder(
+        start_prompt="🎙️ Start Recording",
+        stop_prompt="⏹️ Stop Recording",
+        key="jarvis_mic"
+    )
+
+    if audio and audio.get("bytes"):
+
+        st.success("Voice recording received.")
+
+        if st.button("Process My Voice"):
+
+            with st.spinner("JARVIS is listening..."):
+
+                spoken_text = transcribe_audio(
+                    audio["bytes"]
+                )
+
+            if (
+                spoken_text
+                and not spoken_text.startswith("Voice transcription error")
+                and not spoken_text.startswith("Groq API")
+            ):
+
+                st.info(f"You said: {spoken_text}")
+
+                save_memory("user", spoken_text)
+
+                with st.spinner("JARVIS is thinking..."):
+
+                    response = ask_ai(
+                        spoken_text,
+                        history=recent_history()
+                    )
+
+                st.markdown("### JARVIS")
+
+                st.write(response)
+
+                save_memory("assistant", response)
+
+                speak_text(response)
+
+            else:
+                st.error(spoken_text)
 
 
-def study_assistant():
-    topic = input("Topic or question: ").strip()
-    if topic:
-        print("\n" + ask_ai(
-            "Teach this topic to a beginner using simple language, headings, examples, and a short quiz:\n\n" + topic,
-            system="You are a patient, beginner-friendly study tutor. Explain clearly.",
-        ))
+# ==================== 3. CAMERA ASSISTANT ====================
+
+elif page == "Camera Assistant":
+
+    st.subheader("📷 Camera Assistant")
+
+    st.write(
+        "Capture an image and ask JARVIS to analyze it."
+    )
+
+    photo = st.camera_input("Take a picture")
+
+    if photo:
+
+        st.image(
+            photo,
+            caption="Captured Image",
+            use_container_width=True
+        )
+
+        question = st.text_area(
+            "Ask something about this image",
+            value="Describe this image and explain its important details."
+        )
+
+        if st.button("Analyze Image"):
+
+            with st.spinner("JARVIS is analyzing the image..."):
+
+                answer = analyze_image(
+                    photo.getvalue(),
+                    question
+                )
+
+            st.markdown("### JARVIS Analysis")
+
+            st.write(answer)
 
 
-def coding_assistant():
-    question = input("Coding problem or request: ").strip()
-    if question:
-        print("\n" + ask_ai(
-            "Help with this programming task. Give correct code when needed and explain how to run it:\n\n" + question,
-            system="You are a practical Python and software development mentor.",
-        ))
+# ==================== 4. CALCULATOR ====================
+
+elif page == "Calculator":
+
+    st.subheader("🧮 Calculator")
+
+    expression = st.text_input(
+        "Enter calculation",
+        placeholder="25 * 50"
+    )
+
+    if st.button("Calculate"):
+
+        try:
+            st.success(
+                f"Answer: {calculate(expression)}"
+            )
+
+        except Exception as exc:
+            st.error(str(exc))
 
 
-# -------------------- Notes and tasks --------------------
-def notes_manager():
+# ==================== 5. DATE AND TIME ====================
+
+elif page == "Date & Time":
+
+    st.subheader("🕒 Date and Time")
+
+    st.metric(
+        "Current Time",
+        datetime.now().strftime("%I:%M:%S %p")
+    )
+
+    st.write(
+        datetime.now().strftime("%A, %d %B %Y")
+    )
+
+
+# ==================== 6. WEB SEARCH ====================
+
+elif page == "Web Search":
+
+    st.subheader("🌐 Web Search")
+
+    query = st.text_input("Search anything")
+
+    if st.button("Search") and query.strip():
+
+        with st.spinner("Searching..."):
+            results = web_search(query)
+
+        show_search_results(results, query)
+
+
+# ==================== 7. STUDY ASSISTANT ====================
+
+elif page == "Study Assistant":
+
+    st.subheader("📚 Study Assistant")
+
+    topic = st.text_area("Enter topic or question")
+
+    if st.button("Explain Topic") and topic.strip():
+
+        with st.spinner("Preparing explanation..."):
+
+            answer = ask_ai(
+                "Teach this topic to a beginner using simple language, "
+                "headings, examples, and a short quiz:\n\n" + topic,
+                system="You are a patient beginner-friendly study tutor."
+            )
+
+        st.markdown(answer)
+
+
+# ==================== 8. CODING ASSISTANT ====================
+
+elif page == "Coding Assistant":
+
+    st.subheader("💻 Coding Assistant")
+
+    question = st.text_area(
+        "Enter your coding problem"
+    )
+
+    if st.button("Get Coding Help") and question.strip():
+
+        with st.spinner("JARVIS is working..."):
+
+            answer = ask_ai(
+                "Help with this programming task. Give correct code "
+                "when needed and explain how to run it:\n\n" + question,
+                system="You are a practical Python and software development mentor."
+            )
+
+        st.markdown(answer)
+
+
+# ==================== 9. NOTES MANAGER ====================
+
+elif page == "Notes Manager":
+
+    st.subheader("📝 Notes Manager")
+
     notes = read_json(NOTES_FILE, [])
+
     if not isinstance(notes, list):
         notes = []
-    print("\n1. Add note\n2. View notes\n3. Delete note\n0. Back")
-    choice = input("Choose: ").strip()
-    if choice == "1":
-        title = input("Note title: ").strip() or "Untitled"
-        content = input("Note content: ").strip()
-        if content:
-            notes.append({"title": title, "content": content, "created": datetime.now().isoformat(timespec="seconds")})
+
+    tab1, tab2 = st.tabs([
+        "Add Note",
+        "View Notes"
+    ])
+
+    with tab1:
+
+        with st.form("note_form"):
+
+            title = st.text_input("Note Title")
+
+            content = st.text_area("Note Content")
+
+            save_note = st.form_submit_button("Save Note")
+
+        if save_note and content.strip():
+
+            notes.append({
+                "title": title or "Untitled",
+                "content": content,
+                "created": datetime.now().isoformat()
+            })
+
             write_json(NOTES_FILE, notes)
-            print("Note saved.")
-    elif choice == "2":
+
+            st.success("Note saved.")
+
+            st.rerun()
+
+    with tab2:
+
         if not notes:
-            print("No notes saved yet.")
-        for i, note in enumerate(notes, 1):
-            print(f"{i}. {note.get('title', 'Untitled')} — {note.get('content', '')}")
-    elif choice == "3":
-        for i, note in enumerate(notes, 1):
-            print(f"{i}. {note.get('title', 'Untitled')}")
-        try:
-            index = int(input("Note number to delete: ")) - 1
-            if 0 <= index < len(notes):
-                notes.pop(index)
-                write_json(NOTES_FILE, notes)
-                print("Note deleted.")
-            else:
-                print("Invalid note number.")
-        except ValueError:
-            print("Enter a valid number.")
+            st.info("No notes saved.")
+
+        for index, note in enumerate(notes):
+
+            with st.expander(note.get("title", "Untitled")):
+
+                st.write(note.get("content", ""))
+
+                if st.button(
+                    "Delete",
+                    key=f"note_{index}"
+                ):
+
+                    notes.pop(index)
+
+                    write_json(NOTES_FILE, notes)
+
+                    st.rerun()
 
 
-def task_manager():
+# ==================== 10. TASK MANAGER ====================
+
+elif page == "Task Manager":
+
+    st.subheader("✅ Task Manager")
+
     tasks = read_json(TASKS_FILE, [])
+
     if not isinstance(tasks, list):
         tasks = []
-    print("\n1. Add task\n2. View tasks\n3. Mark complete\n4. Delete task\n0. Back")
-    choice = input("Choose: ").strip()
-    if choice == "1":
-        task = input("Task description: ").strip()
-        if task:
-            tasks.append({"task": task, "done": False, "created": datetime.now().isoformat(timespec="seconds")})
-            write_json(TASKS_FILE, tasks)
-            print("Task saved.")
-    elif choice in {"2", "3", "4"}:
-        if not tasks:
-            print("No tasks saved yet.")
-            return
-        for i, task in enumerate(tasks, 1):
-            print(f"{i}. [{'DONE' if task.get('done') else 'PENDING'}] {task.get('task', '')}")
-        if choice in {"3", "4"}:
-            try:
-                index = int(input("Task number: ")) - 1
-                if not 0 <= index < len(tasks):
-                    print("Invalid task number.")
-                    return
-                if choice == "3":
-                    tasks[index]["done"] = True
-                    print("Task marked complete.")
-                else:
-                    tasks.pop(index)
-                    print("Task deleted.")
+
+    with st.form("task_form"):
+
+        task_text = st.text_input("New Task")
+
+        add_task = st.form_submit_button("Add Task")
+
+    if add_task and task_text.strip():
+
+        tasks.append({
+            "task": task_text,
+            "done": False,
+            "created": datetime.now().isoformat()
+        })
+
+        write_json(TASKS_FILE, tasks)
+
+        st.rerun()
+
+    if not tasks:
+        st.info("No tasks available.")
+
+    for index, task in enumerate(tasks):
+
+        col1, col2 = st.columns([5, 1])
+
+        with col1:
+
+            completed = st.checkbox(
+                task.get("task", ""),
+                value=task.get("done", False),
+                key=f"task_{index}"
+            )
+
+            if completed != task.get("done", False):
+
+                tasks[index]["done"] = completed
+
                 write_json(TASKS_FILE, tasks)
-            except ValueError:
-                print("Enter a valid number.")
+
+                st.rerun()
+
+        with col2:
+
+            if st.button("Delete", key=f"del_task_{index}"):
+
+                tasks.pop(index)
+
+                write_json(TASKS_FILE, tasks)
+
+                st.rerun()
 
 
-def memory_menu():
-    memory = load_memory()
-    print(f"\nSaved conversation entries: {len(memory)}")
-    for item in memory[-10:]:
-        print(f"[{item.get('time', '')}] {item.get('role', '')}: {shorten(str(item.get('content', '')), width=180)}")
-    if input("\nClear all conversation memory? Type YES to confirm, or press Enter: ").strip() == "YES":
-        write_json(MEMORY_FILE, [])
-        print("Conversation memory cleared.")
+# ==================== 11. PDF ASSISTANT ====================
 
+elif page == "PDF Assistant":
 
-def email_writer():
-    purpose = input("What is the email or message for? ").strip()
-    tone = input("Tone (professional/friendly/formal): ").strip() or "professional"
-    if purpose:
-        print("\n" + ask_ai(
-            f"Write a ready-to-send email or message.\nPurpose: {purpose}\nTone: {tone}\n"
-            "Include a subject if it is an email. Do not invent personal facts.",
-            system="You are a professional writing assistant.",
-        ))
+    st.subheader("📄 PDF Assistant")
 
+    uploaded_pdf = st.file_uploader(
+        "Upload PDF",
+        type=["pdf"]
+    )
 
-def help_menu():
-    print("""
-JARVIS HELP
-AI Chat web examples:
-  search ecommerce trends 2026
-  search for Python AI internships
-  Google search latest AI news
-  open Chrome and search AI tools
-  calculate 25*50
-  What time is it?
+    if uploaded_pdf and st.button("Load PDF"):
 
-Browser:
-  A web-related search command opens your default browser automatically
-  to Google search results, and also prints DuckDuckGo search results here.
-  If a website blocks embedded viewing, use the normal browser tab.
+        text, pages = extract_pdf(uploaded_pdf)
 
-PDF:
-  1. Load a PDF using option 9.
-  2. Ask questions using option 10.
-  3. Summarize it using option 11.
+        if text.strip():
 
-Saved data is stored in the data folder beside app.py.
-""")
+            st.session_state.pdf_text = text
 
+            st.success(
+                f"PDF loaded successfully. Pages: {pages}"
+            )
 
-# -------------------- Login and main menu --------------------
-def login():
-    expected_username = os.getenv("JARVIS_USERNAME", "Tehmina")
-    expected_password = os.getenv("JARVIS_PASSWORD", "12345")
-    print("========== JARVIS LOGIN ==========")
-    username = input("Username: ").strip()
-    password = input("Password: ").strip()
-    if username == expected_username and password == expected_password:
-        print("\nLogin successful!\n")
-        return True
-    print("Login failed. Check JARVIS_USERNAME and JARVIS_PASSWORD in .env.")
-    return False
-
-
-def main():
-    print("=" * 54)
-    print("       JARVIS AI ASSISTANT - TEHMINA ANWAR")
-    print("=" * 54)
-    if not login():
-        return
-
-    while True:
-        print("""
-========== JARVIS MAIN MENU ==========
-1.  AI Chat
-2.  Calculator
-3.  Date and Time
-4.  Web Search (opens browser automatically)
-5.  Study Assistant
-6.  Coding Assistant
-7.  Notes Manager
-8.  Task Manager
-9.  Load PDF
-10. Ask Questions About PDF
-11. Summarize PDF
-12. Conversation Memory
-13. Help
-14. Email and Message Writer
-0.  Exit
-""")
-        choice = input("Choose an option: ").strip()
-        if choice == "1":
-            ai_chat()
-        elif choice == "2":
-            calculator_menu()
-        elif choice == "3":
-            date_time_menu()
-        elif choice == "4":
-            query = input("Search query: ").strip()
-            if query:
-                web_search(query)
-        elif choice == "5":
-            study_assistant()
-        elif choice == "6":
-            coding_assistant()
-        elif choice == "7":
-            notes_manager()
-        elif choice == "8":
-            task_manager()
-        elif choice == "9":
-            path = input("Full path to the PDF: ").strip()
-            if path:
-                get_pdf_text(path)
-        elif choice == "10":
-            ask_pdf()
-        elif choice == "11":
-            summarize_pdf()
-        elif choice == "12":
-            memory_menu()
-        elif choice == "13":
-            help_menu()
-        elif choice == "14":
-            email_writer()
-        elif choice == "0":
-            print("JARVIS shutting down. Goodbye!")
-            break
         else:
-            print("Invalid option. Choose a number from 0 to 14.")
+            st.error("No selectable text found in this PDF.")
+
+    if st.session_state.pdf_text:
+
+        st.success("PDF is ready.")
+
+        tab1, tab2 = st.tabs([
+            "Ask Questions",
+            "Summarize PDF"
+        ])
+
+        with tab1:
+
+            question = st.text_input(
+                "Ask a question about PDF"
+            )
+
+            if st.button("Ask JARVIS") and question.strip():
+
+                answer = ask_ai(
+                    "Answer using this PDF content. If the answer is "
+                    "not present, say so.\n\n"
+                    + st.session_state.pdf_text[:18000]
+                    + "\n\nQuestion: "
+                    + question
+                )
+
+                st.markdown(answer)
+
+                save_memory("user", question)
+                save_memory("assistant", answer)
+
+        with tab2:
+
+            if st.button("Summarize PDF"):
+
+                summary = ask_ai(
+                    "Summarize this PDF using headings, key points "
+                    "and conclusion:\n\n"
+                    + st.session_state.pdf_text[:18000]
+                )
+
+                st.markdown(summary)
+
+        if st.button("Clear PDF"):
+            st.session_state.pdf_text = ""
+            st.rerun()
 
 
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nJARVIS stopped.")
+# ==================== 12. CONVERSATION MEMORY ====================
+
+elif page == "Conversation Memory":
+
+    st.subheader("🧠 Conversation Memory")
+
+    memory = load_memory()
+
+    st.metric(
+        "Saved Conversation Entries",
+        len(memory)
+    )
+
+    for item in memory[-30:][::-1]:
+
+        with st.expander(
+            f"{item.get('role')} - {item.get('time')}"
+        ):
+
+            st.write(item.get("content", ""))
+
+    if st.button("Clear All Memory"):
+
+        write_json(MEMORY_FILE, [])
+
+        st.success("Memory cleared.")
+
+        st.rerun()
+
+
+# ==================== 13. EMAIL WRITER ====================
+
+elif page == "Email & Message Writer":
+
+    st.subheader("✉️ Email and Message Writer")
+
+    purpose = st.text_area(
+        "What is your email or message about?"
+    )
+
+    tone = st.selectbox(
+        "Select Tone",
+        ["Professional", "Friendly", "Formal"]
+    )
+
+    if st.button("Write Message") and purpose.strip():
+
+        answer = ask_ai(
+            f"Write a ready-to-send email or message.\n"
+            f"Purpose: {purpose}\nTone: {tone}\n"
+            "Include a subject if it is an email. Do not invent facts.",
+            system="You are a professional writing assistant."
+        )
+
+        st.markdown(answer)
+
+
+# ==================== 14. HELP ====================
+
+elif page == "Help":
+
+    st.subheader("❓ JARVIS Help")
+
+    st.markdown("""
+    ### AI Chat
+    - Ask any question.
+    - Search for information.
+    - Ask for explanations.
+
+    ### Voice Assistant
+    1. Allow microphone permission.
+    2. Start recording.
+    3. Speak to JARVIS.
+    4. Stop recording and process your voice.
+    5. Listen to JARVIS's response.
+
+    ### Camera Assistant
+    1. Open Camera Assistant.
+    2. Allow camera permission.
+    3. Capture a picture.
+    4. Ask a question about the image.
+    5. Click Analyze Image.
+
+    ### PDF Assistant
+    - Upload a PDF.
+    - Ask questions.
+    - Generate PDF summaries.
+
+    ### Other Features
+    - Calculator
+    - Date and Time
+    - Web Search
+    - Study Assistant
+    - Coding Assistant
+    - Notes Manager
+    - Task Manager
+    - Conversation Memory
+    - Email Writer
+    """)
+
+    st.caption("JARVIS AI Assistant | Created by Tehmina Anwar")
+
+
+st.sidebar.divider()
+st.sidebar.caption("JARVIS AI Assistant © Tehmina Anwar")
