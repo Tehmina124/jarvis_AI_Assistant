@@ -1,5 +1,8 @@
-fastapi
+
+streamlit
 groq
 python-dotenv
 ddgs
 pypdf
+gTTS
+streamlit-mic-recorder
